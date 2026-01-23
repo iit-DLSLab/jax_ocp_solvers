@@ -18,6 +18,38 @@ from .linalg_helpers import (
 from .primal_tvlqr import tvlqr, tvlqr_gpu, rollout, rollout_gpu,non_linear_rollout, tvlqr_gpu_constrained, rollout_gpu_constrained,tvlqr_constrained
 import time
 
+@jit
+def regularize(Q, R, M, make_psd, psd_delta):
+    """Regularizes the Q and R matrices.
+
+    Args:
+      Q:             [T+1, n, n]      numpy array.
+      R:             [T, m, m]        numpy array.
+      M:             [T+1, n, m]      numpy array.
+      make_psd:      whether to zero negative eigenvalues after quadratization.
+      psd_delta:     the minimum eigenvalue post PSD cone projection.
+
+    Returns:
+      Q:             [T+1, n, n]      numpy array.
+      R:             [T, m, m]        numpy array.
+    """
+    T, n, m = M.shape
+    psd = vmap(partial(project_psd_cone, delta=psd_delta))
+
+    # This is done to ensure that the R are positive definite.
+    R = lax.cond(make_psd, psd, lambda x: x, R)
+
+    # This is done to ensure that the Q - M R^(-1) M^T are positive semi-definite.
+    Rinv = vmap(lambda t: invert_symmetric_positive_definite_matrix(R[t]))(np.arange(T))
+    MRinvMT = vmap(lambda t: M[t] @ Rinv[t] @ M[t].T)(np.arange(T))
+    QMRinvMT = vmap(lambda t: Q[t] - MRinvMT[t])(np.arange(T))
+    QMRinvMT = lax.cond(make_psd, psd, lambda x: x, QMRinvMT)
+    Q_T = Q[T].reshape([1, n, n])
+    Q_T = lax.cond(make_psd, psd, lambda x: x, Q_T)
+    Q = np.concatenate([QMRinvMT + MRinvMT, Q_T])
+
+    return Q, R
+
 def linearize_scan(fun, argnums=3):
     """Gradient or Jacobian operator using scan.
 
@@ -161,6 +193,10 @@ def compute_search_direction(
 
     R = R_pad[:-1]
     M = M_pad[:-1]
+
+    # Q, R = regularize(Q, R, M, make_psd=True, psd_delta=1e-1)
+    Q = Q + np.eye(Q.shape[1]) * 1e-1
+    R = R + np.eye(R.shape[1]) * 1e-1
 
     linearizer = linearize(lagrangian(cost, dynamics, x0),argnums = 5)
     dynamics_linearizer = linearize(dynamics)
