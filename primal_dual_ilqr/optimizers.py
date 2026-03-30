@@ -15,8 +15,51 @@ from .linalg_helpers import (
     project_psd_cone,
 )
 
-from .primal_tvlqr import tvlqr, tvlqr_gpu, rollout, rollout_gpu,non_linear_rollout, tvlqr_gpu_constrained, rollout_gpu_constrained,tvlqr_constrained
+from .primal_tvlqr import (
+    tvlqr,
+    tvlqr_gpu,
+    rollout,
+    rollout_gpu,
+    non_linear_rollout,
+    rollout_controls,
+    direct_optimal_control_rollout_with_defects,
+    tvlqr_gpu_constrained,
+    rollout_gpu_constrained,
+    tvlqr_constrained,
+)
 import time
+
+@jit
+def regularize(Q, R, M, make_psd, psd_delta):
+    """Regularizes the Q and R matrices.
+
+    Args:
+      Q:             [T+1, n, n]      numpy array.
+      R:             [T, m, m]        numpy array.
+      M:             [T+1, n, m]      numpy array.
+      make_psd:      whether to zero negative eigenvalues after quadratization.
+      psd_delta:     the minimum eigenvalue post PSD cone projection.
+
+    Returns:
+      Q:             [T+1, n, n]      numpy array.
+      R:             [T, m, m]        numpy array.
+    """
+    T, n, m = M.shape
+    psd = vmap(partial(project_psd_cone, delta=psd_delta))
+
+    # This is done to ensure that the R are positive definite.
+    R = lax.cond(make_psd, psd, lambda x: x, R)
+
+    # This is done to ensure that the Q - M R^(-1) M^T are positive semi-definite.
+    Rinv = vmap(lambda t: invert_symmetric_positive_definite_matrix(R[t]))(np.arange(T))
+    MRinvMT = vmap(lambda t: M[t] @ Rinv[t] @ M[t].T)(np.arange(T))
+    QMRinvMT = vmap(lambda t: Q[t] - MRinvMT[t])(np.arange(T))
+    QMRinvMT = lax.cond(make_psd, psd, lambda x: x, QMRinvMT)
+    Q_T = Q[T].reshape([1, n, n])
+    Q_T = lax.cond(make_psd, psd, lambda x: x, Q_T)
+    Q = np.concatenate([QMRinvMT + MRinvMT, Q_T])
+
+    return Q, R
 
 def linearize_scan(fun, argnums=3):
     """Gradient or Jacobian operator using scan.
@@ -161,6 +204,10 @@ def compute_search_direction(
 
     R = R_pad[:-1]
     M = M_pad[:-1]
+
+    # Q, R = regularize(Q, R, M, make_psd=True, psd_delta=1e-2)
+    Q = Q + np.eye(Q.shape[1]) * 1e-2
+    R = R + np.eye(R.shape[1]) * 1e-2
 
     linearizer = linearize(lagrangian(cost, dynamics, x0),argnums = 5)
     dynamics_linearizer = linearize(dynamics)
@@ -600,6 +647,263 @@ def model_evaluator_helper(cost, dynamics,x0, X, U):
     c = np.vstack([x0 - X[0], vmap(residual_fn)(np.arange(T))])
 
     return g, c
+
+
+@partial(jit, static_argnums=(0,))
+def direct_cost_evaluator_helper(cost, X, U):
+    """Evaluates the trajectory cost for a dynamically feasible rollout."""
+
+    T = U.shape[0]
+    costs = vmap(cost)(X, np.pad(U, [[0, 1], [0, 0]]), np.arange(T + 1))
+    return np.sum(costs)
+
+
+@partial(jit, static_argnums=(0,))
+def direct_dynamics_defect_helper(dynamics, x0, X, U):
+    """Evaluates the multiple-shooting defects of a nominal trajectory."""
+
+    T = U.shape[0]
+    residual_fn = lambda t: dynamics(X[t], U[t], t) - X[t + 1]
+    return np.vstack([x0 - X[0], vmap(residual_fn)(np.arange(T))])
+
+@jit
+def direct_model_improvement(Q, q, R, r, M, dX, dU):
+    """Predicted decrease of the quadratic model for a unit step."""
+
+    state_linear = np.sum(q * dX)
+    control_linear = np.sum(r * dU)
+    state_quad = 0.5 * np.sum(
+        vmap(lambda x, q_mat: x.T @ q_mat @ x)(dX, Q)
+    )
+    control_quad = 0.5 * np.sum(
+        vmap(lambda u, r_mat: u.T @ r_mat @ u)(dU, R)
+    )
+    cross_quad = np.sum(
+        vmap(lambda x, m_mat, u: x.T @ m_mat @ u)(dX[:-1], M, dU)
+    )
+    model_value = state_linear + control_linear + state_quad + control_quad + cross_quad
+    return np.maximum(-model_value, 0.0)
+
+
+@jit
+def direct_model_delta_terms(Q, q, R, r, M, dX, dU):
+    """Return the quadratic-model coefficients used in the Goldstein test.
+
+    The FDDP paper writes the expected cost variation of a trial step alpha as
+
+      ΔJ(alpha) = Δ1 * alpha + 0.5 * Δ2 * alpha^2
+
+    where Δ1 is the first-order term and Δ2 collects the second-order terms.
+    """
+
+    delta1 = np.sum(q * dX) + np.sum(r * dU)
+    delta2_state = np.sum(vmap(lambda x, q_mat: x.T @ q_mat @ x)(dX, Q))
+    delta2_control = np.sum(vmap(lambda u, r_mat: u.T @ r_mat @ u)(dU, R))
+    delta2_cross = 2.0 * np.sum(
+        vmap(lambda x, m_mat, u: x.T @ m_mat @ u)(dX[:-1], M, dU)
+    )
+    delta2 = delta2_state + delta2_control + delta2_cross
+    return delta1, delta2
+
+
+@partial(jit, static_argnums=(0, 1, 2, 3))
+def compute_fddp_search_direction(
+    cost,
+    dynamics,
+    hessian_approx,
+    limited_memory,
+    x0,
+    X,
+    U,
+    regularization,
+    defects,
+):
+    """Computes the direct optimal control iLQR search direction."""
+
+    T = U.shape[0]
+    n = X.shape[1]
+    m = U.shape[1]
+
+    pad = lambda A: np.pad(A, [[0, 1], [0, 0]])
+
+    if hessian_approx is None:
+        quadratizer = quadratize(cost)
+        Q, R_pad, M_pad = quadratizer(X, pad(U), np.arange(T + 1))
+    else:
+        Q, R_pad, M_pad = jax.vmap(hessian_approx)(X, pad(U), np.arange(T + 1))
+
+    linearizer = linearize(cost)
+    q, r_pad = linearizer(X, pad(U), np.arange(T + 1))
+    r = r_pad[:-1]
+
+    dynamics_linearizer = linearize(dynamics)
+    A_pad, B_pad = dynamics_linearizer(X, pad(U), np.arange(T + 1))
+    A = A_pad[:-1]
+    B = B_pad[:-1]
+
+    q_terminal = q[-1]
+    q = q.at[-1].set(q_terminal)
+    Q = Q + regularization * np.eye(n)[None, :, :]
+    R = R_pad[:-1] + regularization * np.eye(m)[None, :, :]
+    M = M_pad[:-1]
+    c = defects[1:]
+    dx0 = defects[0]
+
+    if limited_memory:
+        K, k, _, _ = tvlqr(Q, q, R, r, M, A, B, c)
+        dX, dU = rollout(K, k, dx0, A, B, c)
+    else:
+        K, k, _, _ = tvlqr_gpu(Q, q, R, r, M, A, B, c)
+        dX, dU = rollout_gpu(K, k, dx0, A, B, c)
+
+    delta1, delta2 = direct_model_delta_terms(Q, q, R, r, M, dX, dU)
+    return K, k, dX, dU, q, r, delta1, delta2
+
+
+@partial(jit, static_argnums=(0, 1, 3))
+def parallel_goldstein_line_search(
+    cost,
+    dynamics,
+    x0,
+    num_alpha,
+    X_in,
+    U_in,
+    K,
+    k,
+    current_cost,
+    current_defects,
+    delta1,
+    delta2,
+    b1=0.1,
+    b2=2.0,
+):
+    """Evaluate a fixed alpha grid with the Goldstein test from FDDP.
+
+    The paper accepts a trial step when the actual cost variation is bounded by
+    a scaled version of the expected variation ΔJ(alpha). Since our alpha grid is
+    ordered from 1 down to 2^(-num_alpha+1), taking the first accepted element
+    reproduces a backtracking-style Goldstein search without a while loop.
+    """
+
+    alpha_values = np.exp2(-np.arange(num_alpha, dtype=X_in.dtype))
+
+    def evaluate_alpha(alpha):
+        X_new, U_new = direct_optimal_control_rollout_with_defects(
+            dynamics, x0, X_in, U_in, K, k, current_defects, alpha
+        )
+        new_cost = direct_cost_evaluator_helper(cost, X_new, U_new)
+        new_defects = direct_dynamics_defect_helper(dynamics, x0, X_new, U_new)
+        theta_new = np.sum(new_defects * new_defects)
+
+        expected_delta = delta1 * alpha + 0.5 * delta2 * alpha * alpha
+        actual_delta = new_cost - current_cost
+        goldstein_bound = np.where(
+            expected_delta <= 0.0,
+            b1 * expected_delta,
+            b2 * expected_delta,
+        )
+
+        finite = np.logical_and(np.all(np.isfinite(X_new)), np.all(np.isfinite(U_new)))
+        finite = np.logical_and(finite, np.all(np.isfinite(new_defects)))
+        accepted = np.logical_and(finite, actual_delta <= goldstein_bound)
+        safe_cost = np.where(finite, new_cost, np.inf)
+        safe_theta = np.where(finite, theta_new, np.inf)
+        return X_new, U_new, new_defects, safe_cost, safe_theta, accepted
+
+    (
+        X_candidates,
+        U_candidates,
+        defect_candidates,
+        candidate_costs,
+        candidate_thetas,
+        accepted,
+    ) = vmap(evaluate_alpha)(alpha_values)
+
+    any_accepted = np.any(accepted)
+    best_index = np.where(any_accepted, np.argmax(accepted), 0)
+
+    X_best = X_candidates[best_index]
+    U_best = U_candidates[best_index]
+    defects_best = defect_candidates[best_index]
+    cost_best = candidate_costs[best_index]
+    theta_best = candidate_thetas[best_index]
+    alpha_best = alpha_values[best_index]
+
+    return X_best, U_best, defects_best, cost_best, theta_best, alpha_best, any_accepted
+
+
+@partial(jit, static_argnums=(0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18))
+def fddp_mpc(
+    cost,
+    dynamics,
+    hessian_approx,
+    limited_mempory,
+    reference,
+    parameter,
+    W,
+    x0,
+    X_in,
+    U_in,
+    max_iterations=1,
+    num_alpha=3,
+    armijo_factor=1e-4,
+    regularization_init=1.0,
+    regularization_min=1e-6,
+    regularization_lambda=10.0,
+    improvement_tolerance=1e-6,
+    goldstein_b1=0.1,
+    goldstein_b2=2.0,
+):
+    """Single direct optimal control iLQR step with FDDP defect closing."""
+
+    del max_iterations, regularization_lambda, improvement_tolerance
+
+    _cost = partial(cost, W, reference)
+    _hessian_approx = (
+        partial(hessian_approx, W, reference) if hessian_approx is not None else None
+    )
+    _dynamics = partial(dynamics, parameter=parameter)
+
+    X0 = X_in
+    defects0 = direct_dynamics_defect_helper(_dynamics, x0, X0, U_in)
+    cost0 = direct_cost_evaluator_helper(_cost, X0, U_in)
+
+    regularization = np.asarray(regularization_init, dtype=X0.dtype) * 1e-3
+
+    K, k, _, _, _, _, delta1, delta2 = compute_fddp_search_direction(
+        _cost,
+        _dynamics,
+        _hessian_approx,
+        limited_mempory,
+        x0,
+        X0,
+        U_in,
+        regularization,
+        defects0,
+    )
+
+    X_new, U_new, _, _, _, _, accepted = parallel_goldstein_line_search(
+        _cost,
+        _dynamics,
+        x0,
+        num_alpha,
+        X0,
+        U_in,
+        K,
+        k,
+        cost0,
+        defects0,
+        delta1,
+        delta2,
+        b1=goldstein_b1,
+        b2=goldstein_b2,
+    )
+
+    X = np.where(accepted, X_new, X0)
+    U = np.where(accepted, U_new, U_in)
+
+    return X, U
+
 @partial(jit, static_argnums=(0,1,2,3))
 def mpc(
     cost,
@@ -681,153 +985,3 @@ def mpc(
     r,)
 
     return X_new, U_new, V_new
-
-@partial(jit, static_argnums=(0,1,2,3,4,5))
-def al_mpc(
-    cost,
-    dynamics,
-    eq_constraint,
-    ineq_constraint,
-    hessian_approx,
-    limited_mempory,
-    reference,
-    parameter,
-    W,
-    x0,
-    X_in,
-    U_in,
-    V_in,
-    V_equality,
-    V_inequality,
-    penalty,
-    tol
-    ):
-
-    # active set
-
-    _eq_constraint = partial(eq_constraint,parameter)
-    _ineq_constraint = partial(ineq_constraint,parameter)
-
-    eq_constraint_mapped = vectorize(_eq_constraint)
-    ineq_constraint_mapped = vectorize(_ineq_constraint)
-
-    pad = lambda A: np.pad(A, [[0, 1], [0, 0]])
-    N = U_in.shape[0]
-    # evaluate constraints
-    U_pad = pad(U_in)
-
-    equality = eq_constraint_mapped(X_in, U_pad, np.arange(N+1))
-    inequality = ineq_constraint_mapped(X_in, U_pad, np.arange(N+1))
-
-
-    # active_set = jax.vmap(
-    #     lambda t: np.where(
-    #         np.logical_and(np.isclose(V_inequality[t], 0.0), np.less(inequality[t], 0.0)),
-    #         0.0,
-    #         1.0
-    #     )
-    # )(np.arange(N+1))
-
-    def augmented_lagrangian(W,reference,x, u, t):
-
-        # stage cost
-        J = cost(W,reference,x, u, t)
-
-        # stage equality constraint
-        equality = _eq_constraint(x, u, t)
-
-        # stage inequality constraint
-        inequality = _ineq_constraint(x, u, t)
-
-        # active_set = np.invert(np.isclose(V_inequality[t], 0.0) & (inequality < 0.0))
-        # active_set = np.where(np.logical_and(np.isclose(V_inequality[t], 0.0),np.less(inequality,0.0)), 0.0, 1.0)
-        # update cost
-        # J += V_equality[t].T @ equality + 0.5 * penalty * equality.T @ equality
-        # J += V_inequality[t].T @ inequality + 0.5 * penalty * inequality.T @ (
-        #     active_set * inequality )
-        # J += 0.5/penalty *(np.maximum(inequality + penalty * V_inequality[t],0.0)).T @ (np.maximum(inequality + penalty * V_inequality[t],0.0))
-        J += 0.5*penalty *(np.maximum(inequality,0.0)).T @ (np.maximum(inequality,0.0))
-
-        return J
-
-    def augmented_lagrangian_hessian(W,reference,x, u, t):
-        # stage cost
-        Q, R, M = hessian_approx(W,reference,x, u, t)
-
-
-        J_eq_x = jax.jacobian(_eq_constraint, argnums=0)
-        J_eq_u = jax.jacobian(_eq_constraint, argnums=1)
-
-        J_ineq_x = jax.jacobian(_ineq_constraint, argnums=0)
-        J_ineq_u = jax.jacobian(_ineq_constraint, argnums=1)
-
-        # stage inequality constraint
-        inequality = _ineq_constraint(x, u, t)
-
-        # active_set = np.where(np.less(inequality + penalty * V_inequality[t],0.0), 0.0, 1.0)
-
-        active_set = np.where(inequality < 0.0, 0.0, 1.0)
-        # active_set = np.where(np.logical_and(np.isclose(V_inequality[t], 0.0),np.less(inequality,0.0)), 0.0, 1.0)
-        penalty_matrix = 0.5*penalty*np.diag(active_set)
-
-        Q = Q + J_ineq_x(x, u, t).T @ penalty_matrix @J_ineq_x(x, u, t) #+ 0.5/penalty*J_eq_x(x, u, t).T @ J_eq_x(x, u, t)
-        R = R + J_ineq_u(x, u, t).T @ penalty_matrix @J_ineq_u(x, u, t) #+ 0.5/penalty*J_eq_u(x, u, t).T @ J_eq_u(x, u, t)
-        M = M + J_ineq_x(x, u, t).T @ penalty_matrix @J_ineq_u(x, u, t) #+ 0.5/penalty*J_eq_x(x, u, t).T @ J_eq_u(x, u, t)
-
-        return Q, R, M
-
-    X, U, V, _ = mpc(
-                    augmented_lagrangian,
-                    dynamics,
-                    augmented_lagrangian_hessian,
-                    limited_mempory,
-                    reference,
-                    parameter,
-                    W,
-                    x0,
-                    X_in,
-                    U_in,
-                    V_in,
-                    )
-
-    def dual_update(constraint, dual, penalty):
-        return dual + penalty * constraint
-
-    def inequality_projection(dual):
-        return np.maximum(dual, 0.0)
-
-    # vectorize
-
-    dual_update_mapped = vmap(dual_update, in_axes=(0, 0, None))
-    # evaluate constraints
-    U_pad = pad(U)
-
-    equality = eq_constraint_mapped(X, U_pad, np.arange(N+1))
-    inequality = ineq_constraint_mapped(X, U_pad, np.arange(N+1))
-    inequality_projected = inequality_projection(inequality)
-
-    # max_constraint_violation = np.maximum(
-    #     np.max(np.abs(equality)),
-    #     np.max(inequality_projected),
-    # )
-
-    # max_dynamics_violation_sq = np.sum(c * c)
-
-    # augmented Lagrangian update
-    V_equality_new = dual_update_mapped(equality, V_equality, penalty)
-
-    V_inequality_new = dual_update_mapped(inequality, V_inequality, penalty)
-    V_inequality_new = inequality_projection(V_inequality_new)
-     
-    penalty *= np.where(np.max(inequality_projected) > tol, 1.5*penalty, penalty)
-    tol *= np.where(np.max(inequality_projected) > tol, 0.5, 1.0)
-    penalty = np.minimum(penalty, 1e2)
-
-    X, U, V, V_equality_new, V_inequality_new = jax.lax.cond(
-        np.max(np.abs(equality)) > tol,
-        lambda _: (X_in, U_in, V_in, V_equality, V_inequality),
-        lambda _: (X, U, V, V_equality_new, V_inequality_new),
-        operand=None,
-    )
-
-    return X, U, V, V_equality_new, V_inequality_new, penalty, tol
