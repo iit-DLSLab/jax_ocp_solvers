@@ -172,6 +172,7 @@ def compute_search_direction(
     U,
     V,
     c,
+    regularization = 1e-3
 ):
     """Computes the SQP search direction.
 
@@ -193,6 +194,8 @@ def compute_search_direction(
       r: [T, m]    numpy array.
     """
     T = U.shape[0]
+    n = X.shape[1]
+    m = U.shape[1]
 
     pad = lambda A: np.pad(A, [[0, 1], [0, 0]])
 
@@ -202,12 +205,11 @@ def compute_search_direction(
     else:
         Q, R_pad, M_pad = jax.vmap(hessian_approx)(X, pad(U), np.arange(T + 1))
 
-    R = R_pad[:-1]
     M = M_pad[:-1]
 
     # Q, R = regularize(Q, R, M, make_psd=True, psd_delta=1e-2)
-    Q = Q + np.eye(Q.shape[1]) * 1e-2
-    R = R + np.eye(R.shape[1]) * 1e-2
+    Q = Q + regularization * np.eye(n)[None, :, :]
+    R = R_pad[:-1] + regularization * np.eye(m)[None, :, :]
 
     linearizer = linearize(lagrangian(cost, dynamics, x0),argnums = 5)
     dynamics_linearizer = linearize(dynamics)
@@ -397,8 +399,14 @@ def parallel_line_search(
 
     X, U, V, new_g, new_c, new_merit = vmap(body)(alpha_values)
     acceptance = vmap(step_acceptance)(new_merit,alpha_values)
-    best_index = np.where(np.any(acceptance),np.argmin(acceptance),0)
-    return X[best_index], U[best_index], V[best_index], new_g[best_index], new_c[best_index]
+    any_accepted = np.any(acceptance)
+    best_index = np.where(any_accepted,np.argmin(acceptance),0)
+    X_best = np.where(any_accepted, X[best_index], X_in)
+    U_best = np.where(any_accepted, U[best_index], U_in)
+    V_best = np.where(any_accepted, V[best_index], V_in)
+    g_best = np.where(any_accepted, new_g[best_index], current_g)
+    c_best = np.where(any_accepted, new_c[best_index], current_c)
+    return X_best, U_best, V_best, g_best, c_best
 
 @partial(jit, static_argnums=(0))
 def filter_line_search(
@@ -715,8 +723,8 @@ def compute_fddp_search_direction(
     x0,
     X,
     U,
-    regularization,
     defects,
+    regularization = 1e-3
 ):
     """Computes the direct optimal control iLQR search direction."""
 
@@ -832,7 +840,7 @@ def parallel_goldstein_line_search(
     return X_best, U_best, defects_best, cost_best, theta_best, alpha_best, any_accepted
 
 
-@partial(jit, static_argnums=(0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18))
+@partial(jit, static_argnums=(0, 1, 2, 3, 10, 11, 12))
 def fddp_mpc(
     cost,
     dynamics,
@@ -844,19 +852,11 @@ def fddp_mpc(
     x0,
     X_in,
     U_in,
-    max_iterations=1,
     num_alpha=3,
-    armijo_factor=1e-4,
-    regularization_init=1.0,
-    regularization_min=1e-6,
-    regularization_lambda=10.0,
-    improvement_tolerance=1e-6,
     goldstein_b1=0.1,
     goldstein_b2=2.0,
 ):
     """Single direct optimal control iLQR step with FDDP defect closing."""
-
-    del max_iterations, regularization_lambda, improvement_tolerance
 
     _cost = partial(cost, W, reference)
     _hessian_approx = (
@@ -868,8 +868,6 @@ def fddp_mpc(
     defects0 = direct_dynamics_defect_helper(_dynamics, x0, X0, U_in)
     cost0 = direct_cost_evaluator_helper(_cost, X0, U_in)
 
-    regularization = np.asarray(regularization_init, dtype=X0.dtype) * 1e-3
-
     K, k, _, _, _, _, delta1, delta2 = compute_fddp_search_direction(
         _cost,
         _dynamics,
@@ -878,11 +876,10 @@ def fddp_mpc(
         x0,
         X0,
         U_in,
-        regularization,
         defects0,
     )
 
-    X_new, U_new, _, _, _, _, accepted = parallel_goldstein_line_search(
+    X_new, U_new, defects_new, _, _, _, accepted = parallel_goldstein_line_search(
         _cost,
         _dynamics,
         x0,
@@ -902,7 +899,7 @@ def fddp_mpc(
     X = np.where(accepted, X_new, X0)
     U = np.where(accepted, U_new, U_in)
 
-    return X, U
+    return X, U, defects_new
 
 @partial(jit, static_argnums=(0,1,2,3))
 def mpc(
