@@ -520,7 +520,7 @@ def filter_line_search(
     )
     
     return X, U, V
-@partial(jit, static_argnums=(0))
+@partial(jit, static_argnums=(0,11))
 def parallel_filter_line_search(
     model_evaluator,
     X_in,
@@ -534,13 +534,12 @@ def parallel_filter_line_search(
     q,
     r,
     # Hyperparameters
-    alpha_min=1e-4,
+    num_alpha,
     theta_max=1e-2,
     theta_min=1e-6,
     eta=1e-4,
     gamma_phi=1e-6,
     gamma_theta=1e-6,
-    gamma_alpha=0.5,
 ):
     """Performs a backtracking line search.
 
@@ -570,7 +569,7 @@ def parallel_filter_line_search(
       accepted: Whether a step was accepted.
     """
     # Initial values
-    alpha_values = np.exp2(-np.arange(11))
+    alpha_values = np.exp2(-np.arange(num_alpha))
     # alpha = 1.0
     theta_k = np.sum(current_c * current_c)  # Constraint violation measure
     phi_k = current_cost
@@ -901,7 +900,7 @@ def fddp_mpc(
 
     return X, U, defects_new
 
-@partial(jit, static_argnums=(0,1,2,3))
+@partial(jit, static_argnums=(0,1,2,3,11))
 def mpc(
     cost,
     dynamics,
@@ -914,6 +913,7 @@ def mpc(
     X_in,
     U_in,
     V_in,
+    num_alpha=3
     ):
 
     _cost = partial(cost,W,reference)
@@ -979,6 +979,7 @@ def mpc(
     g,
     c,
     q,
-    r,)
+    r,
+    num_alpha=num_alpha,)
 
     return X_new, U_new, V_new
