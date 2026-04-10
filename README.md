@@ -1,3 +1,4 @@
-This repository implements the Primal-Dual iLQR algorithm.
+This repository implements solvers tailoer to solve OCPs in GPU
 
-See https://arxiv.org/pdf/2403.00748 for the technical details.
+* `mpc()` uses the solver presented in https://arxiv.org/pdf/2506.07823 . \
+* `fddp_mpc()` re-implemets https://arxiv.org/pdf/1909.04947 with GPU optimized backward pass.
