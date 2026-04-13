@@ -476,7 +476,7 @@ def tvlqr_gpu(Q, q, R, r, M, A, B, c):
 
 
 @jit
-def rollout(K, k, x0, A, B, c):
+def rollout(K, k, x0, A, B, c, alpha=1.0):
     """Rolls-out time-varying linear policy u[t] = K[t] x[t] + k[t]."""
 
     T, n = c.shape
@@ -485,7 +485,7 @@ def rollout(K, k, x0, A, B, c):
         t = elem
 
         x = carry
-        u = K[t] @ x + k[t]
+        u = K[t] @ x + alpha * k[t]
         next_x = A[t] @ x + B[t] @ u + c[t]
 
         new_carry = next_x
@@ -498,8 +498,8 @@ def rollout(K, k, x0, A, B, c):
     return (np.concatenate([x0.reshape([1, n]), X]), U)
 
 @partial(jit, static_argnums=(0))
-def non_linear_rollout(dynamics,x0,K,k,U):
-    """Rolls-out time-varying linear policy u[t] = K[t] x[t] + k[t]."""
+def non_linear_rollout(dynamics, x0, K, k, U, alpha=1.0):
+    """Rolls out a nonlinear policy around an open-loop control sequence."""
 
     T = k.shape[0]
     n = x0.shape[0]
@@ -508,8 +508,8 @@ def non_linear_rollout(dynamics,x0,K,k,U):
         t = elem
 
         x = carry
-        u = K[t] @ x + k[t] + U[t]
-        next_x = dynamics(x,u,t)
+        u = K[t] @ x + alpha * k[t] + U[t]
+        next_x = dynamics(x, u, t)
 
         new_carry = next_x
         new_output = (next_x, u)
@@ -520,8 +520,74 @@ def non_linear_rollout(dynamics,x0,K,k,U):
 
     return (np.concatenate([x0.reshape([1, n]), X]), U)
 
+
+@partial(jit, static_argnums=(0))
+def rollout_controls(dynamics, x0, U):
+    """Roll out dynamics under an open-loop control sequence."""
+
+    T = U.shape[0]
+    n = x0.shape[0]
+
+    def f(carry, elem):
+        u, t = elem
+        next_x = dynamics(carry, u, t)
+        return next_x, next_x
+
+    X = lax.scan(f, x0, (U, np.arange(T)))[1]
+    return np.concatenate([x0.reshape([1, n]), X.reshape(T, n)])
+
+
+@partial(jit, static_argnums=(0))
+def direct_optimal_control_rollout(dynamics, x0, X_ref, U_ref, K, k, alpha):
+    """Nonlinear forward pass for direct optimal control iLQR/DDP.
+
+    The control law matches the standard DDP/iLQR forward rollout:
+    u_t = u_ref_t + alpha * k_t + K_t (x_t - x_ref_t).
+    """
+
+    T = U_ref.shape[0]
+    n = x0.shape[0]
+
+    def f(carry, elem):
+        t = elem
+        x = carry
+        dx = x - X_ref[t]
+        u = U_ref[t] + alpha * k[t] + K[t] @ dx
+        next_x = dynamics(x, u, t)
+        return next_x, (next_x, u)
+
+    X, U = lax.scan(f, x0, np.arange(T), T)[1]
+    return np.concatenate([x0.reshape([1, n]), X.reshape(T, n)]), U
+
+
+@partial(jit, static_argnums=(0))
+def direct_optimal_control_rollout_with_defects(
+    dynamics, x0, X_ref, U_ref, K, k, defects, alpha
+):
+    """FDDP-style nonlinear forward pass that contracts shooting defects.
+
+    The initial node and each subsequent node retain a fraction ``1-alpha`` of the
+    current dynamics defect instead of forcing a fully feasible rollout for
+    exploratory steps.
+    """
+
+    T = U_ref.shape[0]
+    n = x0.shape[0]
+    x_init = x0 - (1.0 - alpha) * defects[0]
+
+    def f(carry, elem):
+        t = elem
+        x = carry
+        dx = x - X_ref[t]
+        u = U_ref[t] + alpha * k[t] + K[t] @ dx
+        next_x = dynamics(x, u, t) - (1.0 - alpha) * defects[t + 1]
+        return next_x, (next_x, u)
+
+    X, U = lax.scan(f, x_init, np.arange(T), T)[1]
+    return np.concatenate([x_init.reshape([1, n]), X.reshape(T, n)]), U
+
 @jit
-def rollout_gpu(K, k, x0, A, B, c):
+def rollout_gpu(K, k, x0, A, B, c, alpha=1.0):
     """Rolls-out time-varying linear policy u[t] = K[t] x[t] + k[t]."""
     T, _, n = K.shape
 
@@ -533,7 +599,7 @@ def rollout_gpu(K, k, x0, A, B, c):
         return np.concatenate([G @ F, (g + G @ f).reshape([1, n])])
 
     get_elem = lambda t: np.concatenate(
-        [A[t] + B[t] @ K[t], (c[t] + B[t] @ k[t]).reshape([1, n])]
+        [A[t] + B[t] @ K[t], (c[t] + alpha * (B[t] @ k[t])).reshape([1, n])]
     )
     elems = vmap(get_elem)(np.arange(T))
     comp = lax.associative_scan(lambda l, r: vmap(fn)(l, r), elems)
@@ -544,7 +610,7 @@ def rollout_gpu(K, k, x0, A, B, c):
         ]
     )
 
-    U = vmap(lambda t: K[t] @ X[t] + k[t])(np.arange(T))
+    U = vmap(lambda t: K[t] @ X[t] + alpha * k[t])(np.arange(T))
 
     return X, U
 
