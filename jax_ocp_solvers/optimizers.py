@@ -547,12 +547,13 @@ def parallel_filter_line_search(
     q,
     r,
     # Hyperparameters
-    num_alpha,
+    num_alpha=11,
     theta_max=1e-2,
     theta_min=1e-6,
     eta=1e-4,
     gamma_phi=1e-6,
     gamma_theta=1e-6,
+    gamma_alpha=0.5,
 ):
     """Performs a backtracking line search.
 
@@ -564,14 +565,14 @@ def parallel_filter_line_search(
       dU: [T, m] numpy array of control search direction.
       dV: [T+1, n] numpy array of multiplier search direction.
       current_cost: Current cost value (phi_k).
-      current_c: Current constraint residuals used to evaluate theta_k.
-      q: Objective gradient with respect to the states.
-      r: Objective gradient with respect to the controls.
+      current_c: Current constraint violation (theta_k).
+      alpha_min: Minimum step size.
       theta_max: Maximum acceptable constraint violation.
       theta_min: Minimum constraint violation worth considering.
       eta: Armijo parameter for sufficient decrease.
       gamma_phi: Cost reduction parameter.
       gamma_theta: Constraint violation reduction parameter.
+      gamma_alpha: Step size reduction factor.
 
     Returns:
       X: [T+1, n] numpy array of updated states.
@@ -588,6 +589,8 @@ def parallel_filter_line_search(
     slope = np.sum(q * dX) + np.sum(r * dU)
 
     def body(alpha):
+        # _, _, _, alpha, _ = inputs
+
         # Compute trial point
         X_new = X_in + alpha * dX
         U_new = U_in + alpha * dU
@@ -621,8 +624,8 @@ def parallel_filter_line_search(
 
         # Case 3: Either cost or constraint violation is significantly reduced
         condition3 = np.logical_not(np.logical_or(condition1, condition2))
-        case3 = np.logical_and(condition3, np.logical_or(
-            phi_new < phi_k - gamma_phi * theta_k,
+        case3 = np.logical_and(condition3,np.logical_or(
+            phi_new < phi_k - gamma_phi * phi_k,
             theta_new < (1 - gamma_theta) * theta_k
         ))
 
@@ -634,15 +637,15 @@ def parallel_filter_line_search(
         return X_new, U_new, V_new, new_accepted
 
     # Run the backtracking loop
-    X, U, V, accepted = vmap(body)(alpha_values)
-    any_accepted = np.any(accepted)
-    best_index = np.argmax(accepted)
+    X, U, V,accepted = vmap(body)(alpha_values)
+    best_index = np.where(np.any(accepted), np.argmax(accepted), -1)
 
-    X_new = np.where(any_accepted, X[best_index], X_in)
-    U_new = np.where(any_accepted, U[best_index], U_in)
-    V_new = np.where(any_accepted, V[best_index], V_in)
-
+    X_new = X[best_index]
+    U_new = U[best_index]
+    V_new = V[best_index]
+    
     return X_new, U_new, V_new
+
 
 @partial(jit, static_argnums=(0, 1))
 def model_evaluator_helper(cost, dynamics,x0, X, U):
