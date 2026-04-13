@@ -161,6 +161,7 @@ def lagrangian(cost, dynamics, x0):
         return c1 + c2 + c3
 
     return fun
+
 @partial(jit, static_argnums=(0, 1, 2, 3))
 def compute_search_direction(
     cost,
@@ -440,7 +441,9 @@ def filter_line_search(
       dU: [T, m] numpy array of control search direction.
       dV: [T+1, n] numpy array of multiplier search direction.
       current_cost: Current cost value (phi_k).
-      current_c: Current constraint violation (theta_k).
+      current_c: Current constraint residuals used to evaluate theta_k.
+      q: Objective gradient with respect to the states.
+      r: Objective gradient with respect to the controls.
       alpha_min: Minimum step size.
       theta_max: Maximum acceptable constraint violation.
       theta_min: Minimum constraint violation worth considering.
@@ -459,13 +462,13 @@ def filter_line_search(
     """
     # Initial values
     alpha = 1.0
-    theta_k = np.sum(current_c * current_c)  # Constraint violation measure
+    theta_k =  np.sqrt(np.sum(current_c * current_c))
     phi_k = current_cost
-    slope = np.sum(q*dX) + np.sum(r*dU)
+    slope = np.sum(q * dX) + np.sum(r * dU)
 
     def continuation_criterion(inputs):
         _, _, _, alpha, accepted = inputs
-        return np.logical_and(np.logical_not(accepted), alpha > alpha_min)
+        return np.logical_and(np.logical_not(accepted), alpha >= alpha_min)
 
     def body(inputs):
         _, _, _, alpha, _ = inputs
@@ -477,8 +480,12 @@ def filter_line_search(
 
         # Evaluate at new point
         new_cost, new_c = model_evaluator(X_new, U_new)
-        theta_new = np.sum(new_c * new_c)  # Constraint violation measure
+        theta_new =  np.sqrt(np.sum(new_c * new_c))
         phi_new = new_cost
+        finite = np.logical_and(np.all(np.isfinite(X_new)), np.all(np.isfinite(U_new)))
+        finite = np.logical_and(finite, np.all(np.isfinite(V_new)))
+        finite = np.logical_and(finite, np.isfinite(phi_new))
+        finite = np.logical_and(finite, np.all(np.isfinite(new_c)))
 
         # Case 1: Large constraint violation but improving
         condition1 = theta_new > theta_max
@@ -499,13 +506,15 @@ def filter_line_search(
 
         # Case 3: Either cost or constraint violation is significantly reduced
         condition3 = np.logical_not(np.logical_or(condition1, condition2))
-        case3 = np.logical_and(condition3,np.logical_or(
-            phi_new < phi_k - gamma_phi * phi_k,
+        case3 = np.logical_and(condition3, np.logical_or(
+            phi_new < phi_k - gamma_phi * theta_k,
             theta_new < (1 - gamma_theta) * theta_k
         ))
 
         # Accept if any case is satisfied
-        new_accepted = np.logical_or(np.logical_or(case1, case2), case3)
+        new_accepted = np.logical_and(
+            finite, np.logical_or(np.logical_or(case1, case2), case3)
+        )
 
         # If not accepted, reduce alpha
         alpha = np.where(new_accepted, alpha, gamma_alpha * alpha)
@@ -518,7 +527,11 @@ def filter_line_search(
         body,
         (X_in, U_in, V_in, alpha, False)
     )
-    
+
+    X = np.where(accepted, X, X_in)
+    U = np.where(accepted, U, U_in)
+    V = np.where(accepted, V, V_in)
+
     return X, U, V
 @partial(jit, static_argnums=(0,11))
 def parallel_filter_line_search(
@@ -551,14 +564,14 @@ def parallel_filter_line_search(
       dU: [T, m] numpy array of control search direction.
       dV: [T+1, n] numpy array of multiplier search direction.
       current_cost: Current cost value (phi_k).
-      current_c: Current constraint violation (theta_k).
-      alpha_min: Minimum step size.
+      current_c: Current constraint residuals used to evaluate theta_k.
+      q: Objective gradient with respect to the states.
+      r: Objective gradient with respect to the controls.
       theta_max: Maximum acceptable constraint violation.
       theta_min: Minimum constraint violation worth considering.
       eta: Armijo parameter for sufficient decrease.
       gamma_phi: Cost reduction parameter.
       gamma_theta: Constraint violation reduction parameter.
-      gamma_alpha: Step size reduction factor.
 
     Returns:
       X: [T+1, n] numpy array of updated states.
@@ -569,19 +582,12 @@ def parallel_filter_line_search(
       accepted: Whether a step was accepted.
     """
     # Initial values
-    alpha_values = np.exp2(-np.arange(num_alpha))
-    # alpha = 1.0
-    theta_k = np.sum(current_c * current_c)  # Constraint violation measure
+    alpha_values = np.exp2(-np.arange(num_alpha, dtype=X_in.dtype))
+    theta_k =  np.sqrt(np.sum(current_c * current_c))
     phi_k = current_cost
-    slope = np.sum(q*dX) + np.sum(r*dU)
-
-    # def continuation_criterion(inputs):
-    #     _, _, _, alpha, accepted = inputs
-    #     return np.logical_and(np.logical_not(accepted), alpha > alpha_min)
+    slope = np.sum(q * dX) + np.sum(r * dU)
 
     def body(alpha):
-        # _, _, _, alpha, _ = inputs
-
         # Compute trial point
         X_new = X_in + alpha * dX
         U_new = U_in + alpha * dU
@@ -589,8 +595,12 @@ def parallel_filter_line_search(
 
         # Evaluate at new point
         new_cost, new_c = model_evaluator(X_new, U_new)
-        theta_new = np.sum(new_c * new_c)  # Constraint violation measure
+        theta_new =  np.sqrt(np.sum(new_c * new_c))
         phi_new = new_cost
+        finite = np.logical_and(np.all(np.isfinite(X_new)), np.all(np.isfinite(U_new)))
+        finite = np.logical_and(finite, np.all(np.isfinite(V_new)))
+        finite = np.logical_and(finite, np.isfinite(phi_new))
+        finite = np.logical_and(finite, np.all(np.isfinite(new_c)))
 
         # Case 1: Large constraint violation but improving
         condition1 = theta_new > theta_max
@@ -611,24 +621,27 @@ def parallel_filter_line_search(
 
         # Case 3: Either cost or constraint violation is significantly reduced
         condition3 = np.logical_not(np.logical_or(condition1, condition2))
-        case3 = np.logical_and(condition3,np.logical_or(
-            phi_new < phi_k - gamma_phi * phi_k,
+        case3 = np.logical_and(condition3, np.logical_or(
+            phi_new < phi_k - gamma_phi * theta_k,
             theta_new < (1 - gamma_theta) * theta_k
         ))
 
         # Accept if any case is satisfied
-        new_accepted = np.logical_or(np.logical_or(case1, case2), case3)
+        new_accepted = np.logical_and(
+            finite, np.logical_or(np.logical_or(case1, case2), case3)
+        )
 
         return X_new, U_new, V_new, new_accepted
 
     # Run the backtracking loop
-    X, U, V,accepted = vmap(body)(alpha_values)
-    best_index = np.where(np.any(accepted), np.argmax(accepted), -1)
+    X, U, V, accepted = vmap(body)(alpha_values)
+    any_accepted = np.any(accepted)
+    best_index = np.argmax(accepted)
 
-    X_new = X[best_index]
-    U_new = U[best_index]
-    V_new = V[best_index]
-    
+    X_new = np.where(any_accepted, X[best_index], X_in)
+    U_new = np.where(any_accepted, U[best_index], U_in)
+    V_new = np.where(any_accepted, V[best_index], V_in)
+
     return X_new, U_new, V_new
 
 @partial(jit, static_argnums=(0, 1))
@@ -851,7 +864,7 @@ def fddp_mpc(
     x0,
     X_in,
     U_in,
-    num_alpha=3,
+    num_alpha=11,
     goldstein_b1=0.1,
     goldstein_b2=2.0,
 ):
@@ -913,7 +926,7 @@ def mpc(
     X_in,
     U_in,
     V_in,
-    num_alpha=3
+    num_alpha=11
     ):
 
     _cost = partial(cost,W,reference)
