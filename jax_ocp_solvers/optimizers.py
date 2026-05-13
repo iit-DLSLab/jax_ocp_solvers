@@ -162,6 +162,52 @@ def lagrangian(cost, dynamics, x0):
 
     return fun
 
+
+def bind_dynamics_parameter(dynamics, parameter):
+    if hasattr(dynamics, "with_parameter"):
+        return dynamics.with_parameter(parameter)
+    return partial(dynamics, parameter=parameter)
+
+
+def bind_cost_reference(cost, W, reference):
+    if hasattr(cost, "with_reference"):
+        return cost.with_reference(W, reference)
+    return partial(cost, W, reference)
+
+
+def has_backend_linearizer(dynamics):
+    return hasattr(dynamics, "linearize_trajectory")
+
+
+def dynamics_jacobians(dynamics, X, U, timesteps):
+    if has_backend_linearizer(dynamics):
+        return dynamics.linearize_trajectory(X, U, timesteps)
+    return linearize(dynamics)(X, U, timesteps)
+
+
+def cost_derivatives(cost, X, U, timesteps):
+    if hasattr(cost, "derivatives_trajectory"):
+        return cost.derivatives_trajectory(X, U, timesteps)
+    q, r = linearize(cost)(X, U, timesteps)
+    Q, R, M = quadratize(cost)(X, U, timesteps)
+    return q, r, Q, R, M
+
+
+def lagrangian_gradients_and_dynamics_jacobians(cost, dynamics, x0, X, U, timesteps, V_next, V):
+    if not has_backend_linearizer(dynamics):
+        linearizer = linearize(lagrangian(cost, dynamics, x0), argnums=5)
+        dynamics_linearizer = linearize(dynamics)
+        q, r_pad = linearizer(X, U, timesteps, V_next, V)
+        A_pad, B_pad = dynamics_linearizer(X, U, timesteps)
+        return q, r_pad, A_pad, B_pad
+
+    cost_linearizer = linearize(cost)
+    q_cost, r_pad_cost = cost_linearizer(X, U, timesteps)
+    A_pad, B_pad = dynamics.linearize_trajectory(X, U, timesteps)
+    q = q_cost + np.einsum("tji,tj->ti", A_pad, V_next) - V
+    r_pad = r_pad_cost + np.einsum("tji,tj->ti", B_pad, V_next)
+    return q, r_pad, A_pad, B_pad
+
 @partial(jit, static_argnums=(0, 1, 2, 3))
 def compute_search_direction(
     cost,
@@ -200,11 +246,16 @@ def compute_search_direction(
 
     pad = lambda A: np.pad(A, [[0, 1], [0, 0]])
 
+    U_pad = pad(U)
+    timesteps = np.arange(T + 1)
+
     if hessian_approx is None:
-        quadratizer = quadratize(cost)
-        Q, R_pad, M_pad = quadratizer(X, pad(U), np.arange(T + 1))
+        q_cost, r_pad_cost, Q, R_pad, M_pad = cost_derivatives(
+            cost, X, U_pad, timesteps
+        )
     else:
         Q, R_pad, M_pad = jax.vmap(hessian_approx)(X, pad(U), np.arange(T + 1))
+        q_cost, r_pad_cost = linearize(cost)(X, U_pad, timesteps)
 
     M = M_pad[:-1]
 
@@ -212,13 +263,11 @@ def compute_search_direction(
     Q = Q + regularization * np.eye(n)[None, :, :]
     R = R_pad[:-1] + regularization * np.eye(m)[None, :, :]
 
-    linearizer = linearize(lagrangian(cost, dynamics, x0),argnums = 5)
-    dynamics_linearizer = linearize(dynamics)
-
-    q, r_pad = linearizer(X, pad(U), np.arange(T + 1), pad(V[1:]), V)
+    A_pad, B_pad = dynamics_jacobians(dynamics, X, U_pad, timesteps)
+    q = q_cost + np.einsum("tji,tj->ti", A_pad, pad(V[1:])) - V
+    r_pad = r_pad_cost + np.einsum("tji,tj->ti", B_pad, pad(V[1:]))
     r = r_pad[:-1]
 
-    A_pad, B_pad = dynamics_linearizer(X, pad(U), np.arange(T + 1))
     A = A_pad[:-1]
     B = B_pad[:-1]
 
@@ -749,18 +798,17 @@ def compute_fddp_search_direction(
 
     pad = lambda A: np.pad(A, [[0, 1], [0, 0]])
 
-    if hessian_approx is None:
-        quadratizer = quadratize(cost)
-        Q, R_pad, M_pad = quadratizer(X, pad(U), np.arange(T + 1))
-    else:
-        Q, R_pad, M_pad = jax.vmap(hessian_approx)(X, pad(U), np.arange(T + 1))
+    U_pad = pad(U)
+    timesteps = np.arange(T + 1)
 
-    linearizer = linearize(cost)
-    q, r_pad = linearizer(X, pad(U), np.arange(T + 1))
+    if hessian_approx is None:
+        q, r_pad, Q, R_pad, M_pad = cost_derivatives(cost, X, U_pad, timesteps)
+    else:
+        Q, R_pad, M_pad = jax.vmap(hessian_approx)(X, U_pad, timesteps)
+        q, r_pad = linearize(cost)(X, U_pad, timesteps)
     r = r_pad[:-1]
 
-    dynamics_linearizer = linearize(dynamics)
-    A_pad, B_pad = dynamics_linearizer(X, pad(U), np.arange(T + 1))
+    A_pad, B_pad = dynamics_jacobians(dynamics, X, U_pad, timesteps)
     A = A_pad[:-1]
     B = B_pad[:-1]
 
@@ -873,11 +921,11 @@ def fddp_mpc(
 ):
     """Single direct optimal control iLQR step with FDDP defect closing."""
 
-    _cost = partial(cost, W, reference)
+    _cost = bind_cost_reference(cost, W, reference)
     _hessian_approx = (
         partial(hessian_approx, W, reference) if hessian_approx is not None else None
     )
-    _dynamics = partial(dynamics, parameter=parameter)
+    _dynamics = bind_dynamics_parameter(dynamics, parameter)
 
     X0 = X_in
     defects0 = direct_dynamics_defect_helper(_dynamics, x0, X0, U_in)
@@ -932,12 +980,12 @@ def mpc(
     num_alpha=11
     ):
 
-    _cost = partial(cost,W,reference)
+    _cost = bind_cost_reference(cost,W,reference)
     if hessian_approx is not None:
         _hessian_approx = partial(hessian_approx,W,reference)
     else:
         _hessian_approx = None
-    _dynamics = partial(dynamics,parameter=parameter)
+    _dynamics = bind_dynamics_parameter(dynamics, parameter)
     model_evaluator = partial(model_evaluator_helper, _cost, _dynamics,x0)
     g, c = model_evaluator(X_in, U_in)
     dX,dU, dV, q, r = compute_search_direction(
