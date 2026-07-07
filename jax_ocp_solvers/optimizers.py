@@ -26,6 +26,7 @@ from .primal_tvlqr import (
     tvlqr_gpu_constrained,
     rollout_gpu_constrained,
     tvlqr_constrained,
+    rollout_constrained,
 )
 import time
 
@@ -162,6 +163,7 @@ def lagrangian(cost, dynamics, x0):
 
     return fun
 
+
 @partial(jit, static_argnums=(0, 1, 2, 3))
 def compute_search_direction(
     cost,
@@ -232,6 +234,171 @@ def compute_search_direction(
     dV = dual_lqr(dX, P, p)
 
     return dX, dU, dV, q, r
+
+
+@partial(jit, static_argnums=(0, 1, 2, 3, 4))
+def compute_equality_search_direction(
+    cost,
+    dynamics,
+    equality,
+    hessian_approx,
+    limited_memory,
+    x0,
+    X,
+    U,
+    V,
+    Veq,
+    c,
+    h,
+    regularization=1e-6,
+):
+    """Computes the SQP direction for dynamics plus stage equalities.
+
+    The stage equality is linearized as
+      equality(X[t], U[t], t) + hx[t] dX[t] + hu[t] dU[t] = 0.
+    """
+
+    T = U.shape[0]
+    n = X.shape[1]
+    m = U.shape[1]
+
+    pad = lambda A: np.pad(A, [[0, 1], [0, 0]])
+
+    if hessian_approx is None:
+        quadratizer = quadratize(cost)
+        Q, R_pad, M_pad = quadratizer(X, pad(U), np.arange(T + 1))
+    else:
+        Q, R_pad, M_pad = jax.vmap(hessian_approx)(X, pad(U), np.arange(T + 1))
+
+    M = M_pad[:-1]
+    Q = Q + regularization * np.eye(n)[None, :, :]
+    R = R_pad[:-1] + regularization * np.eye(m)[None, :, :]
+
+    dynamics_linearizer = linearize(dynamics)
+    A_pad, B_pad = dynamics_linearizer(X, pad(U), np.arange(T + 1))
+    A = A_pad[:-1]
+    B = B_pad[:-1]
+
+    equality_linearizer = linearize(equality)
+    hx_pad, hu_pad = equality_linearizer(X, pad(U), np.arange(T + 1))
+    hx = hx_pad[:-1]
+    hu = hu_pad[:-1]
+
+    linearizer = linearize(lagrangian(cost, dynamics, x0), argnums=5)
+    q, r_pad = linearizer(
+        X,
+        pad(U),
+        np.arange(T + 1),
+        pad(V[1:]),
+        V,
+    )
+    r = r_pad[:-1]
+
+    eq_q = vmap(lambda hxt, veqt: hxt.T @ veqt)(hx, Veq)
+    eq_r = vmap(lambda hut, veqt: hut.T @ veqt)(hu, Veq)
+    q = q.at[:-1].add(eq_q)
+    r = r + eq_r
+
+    if limited_memory:
+        K, k, P, p, K_eq, k_eq = tvlqr_constrained(
+            Q, q, R, r, M, A, B, c[1:], hx, hu, h
+        )
+        dX, dU, dVeq = rollout_constrained(K, k, c[0], A, B, c[1:], K_eq, k_eq)
+    else:
+        K, k, P, p, K_eq, k_eq = tvlqr_gpu_constrained(
+            Q, q, R, r, M, A, B, c[1:], hx, hu, h
+        )
+        dX, dU, dVeq = rollout_gpu_constrained(
+            K, k, c[0], A, B, c[1:], K_eq, k_eq
+        )
+
+    dV = dual_lqr_backward_constrained(Q, q, M, A, hx, dX, dU, dVeq)
+
+    return dX, dU, dV, dVeq, q, r
+
+
+@partial(jit, static_argnums=(0, 1, 2, 3, 4))
+def compute_equality_fddp_search_direction(
+    cost,
+    dynamics,
+    equality,
+    hessian_approx,
+    limited_memory,
+    x0,
+    X,
+    U,
+    V,
+    Veq,
+    defects,
+    h,
+    regularization=1e-6,
+):
+    """Computes the equality-constrained FDDP search direction.
+
+    This is the same constrained Riccati direction as ``mpc_equality`` but it
+    exposes the feedback policy and value-function derivatives needed by the
+    feasibility-driven nonlinear rollout and Goldstein merit test.
+    """
+
+    T = U.shape[0]
+    n = X.shape[1]
+    m = U.shape[1]
+
+    pad = lambda A: np.pad(A, [[0, 1], [0, 0]])
+
+    if hessian_approx is None:
+        quadratizer = quadratize(cost)
+        Q, R_pad, M_pad = quadratizer(X, pad(U), np.arange(T + 1))
+    else:
+        Q, R_pad, M_pad = jax.vmap(hessian_approx)(X, pad(U), np.arange(T + 1))
+
+    M = M_pad[:-1]
+    Q = Q + regularization * np.eye(n)[None, :, :]
+    R = R_pad[:-1] + regularization * np.eye(m)[None, :, :]
+
+    dynamics_linearizer = linearize(dynamics)
+    A_pad, B_pad = dynamics_linearizer(X, pad(U), np.arange(T + 1))
+    A = A_pad[:-1]
+    B = B_pad[:-1]
+
+    equality_linearizer = linearize(equality)
+    hx_pad, hu_pad = equality_linearizer(X, pad(U), np.arange(T + 1))
+    hx = hx_pad[:-1]
+    hu = hu_pad[:-1]
+
+    linearizer = linearize(lagrangian(cost, dynamics, x0), argnums=5)
+    q, r_pad = linearizer(
+        X,
+        pad(U),
+        np.arange(T + 1),
+        pad(V[1:]),
+        V,
+    )
+    r = r_pad[:-1]
+
+    eq_q = vmap(lambda hxt, veqt: hxt.T @ veqt)(hx, Veq)
+    eq_r = vmap(lambda hut, veqt: hut.T @ veqt)(hu, Veq)
+    q = q.at[:-1].add(eq_q)
+    r = r + eq_r
+
+    if limited_memory:
+        K, k, P, p, K_eq, k_eq = tvlqr_constrained(
+            Q, q, R, r, M, A, B, defects[1:], hx, hu, h
+        )
+        dX, dU, dVeq = rollout_constrained(
+            K, k, defects[0], A, B, defects[1:], K_eq, k_eq
+        )
+    else:
+        K, k, P, p, K_eq, k_eq = tvlqr_gpu_constrained(
+            Q, q, R, r, M, A, B, defects[1:], hx, hu, h
+        )
+        dX, dU, dVeq = rollout_gpu_constrained(
+            K, k, defects[0], A, B, defects[1:], K_eq, k_eq
+        )
+
+    dV = dual_lqr_backward_constrained(Q, q, M, A, hx, dX, dU, dVeq)
+
+    return K, k, dX, dU, dV, dVeq, q, r, R, B, P, p
 @jit
 def merit_rho(c, dV):
     """Determines the merit function penalty parameter to be used.
@@ -647,6 +814,189 @@ def parallel_filter_line_search(
     return X_new, U_new, V_new
 
 
+@partial(jit, static_argnums=(0, 13))
+def parallel_filter_line_search_equality(
+    model_evaluator,
+    X_in,
+    U_in,
+    V_in,
+    Veq_in,
+    dX,
+    dU,
+    dV,
+    dVeq,
+    current_cost,
+    current_c,
+    q,
+    r,
+    # Hyperparameters
+    num_alpha=11,
+    theta_max=1e-2,
+    theta_min=1e-6,
+    eta=1e-4,
+    gamma_phi=1e-6,
+    gamma_theta=1e-6,
+):
+    """Parallel filter line search for dynamics and stage equalities."""
+
+    alpha_values = np.exp2(-np.arange(num_alpha, dtype=X_in.dtype))
+    theta_k = np.sqrt(np.sum(current_c * current_c))
+    phi_k = current_cost
+    slope = np.sum(q * dX) + np.sum(r * dU)
+
+    def body(alpha):
+        X_new = X_in + alpha * dX
+        U_new = U_in + alpha * dU
+        V_new = V_in + alpha * dV
+        Veq_new = Veq_in + alpha * dVeq
+
+        new_cost, new_c = model_evaluator(X_new, U_new)
+        theta_new = np.sqrt(np.sum(new_c * new_c))
+        phi_new = new_cost
+        finite = np.logical_and(np.all(np.isfinite(X_new)), np.all(np.isfinite(U_new)))
+        finite = np.logical_and(finite, np.all(np.isfinite(V_new)))
+        finite = np.logical_and(finite, np.all(np.isfinite(Veq_new)))
+        finite = np.logical_and(finite, np.isfinite(phi_new))
+        finite = np.logical_and(finite, np.all(np.isfinite(new_c)))
+
+        condition1 = theta_new > theta_max
+        case1 = np.logical_and(
+            condition1,
+            theta_new < (1 - gamma_theta) * theta_k,
+        )
+
+        condition2 = np.logical_and(
+            np.maximum(theta_new, theta_k) < theta_min,
+            slope < 0,
+        )
+        case2 = np.logical_and(
+            condition2,
+            phi_new < phi_k + eta * alpha * slope,
+        )
+
+        condition3 = np.logical_not(np.logical_or(condition1, condition2))
+        case3 = np.logical_and(
+            condition3,
+            np.logical_or(
+                phi_new < phi_k - gamma_phi * phi_k,
+                theta_new < (1 - gamma_theta) * theta_k,
+            ),
+        )
+
+        accepted = np.logical_and(
+            finite, np.logical_or(np.logical_or(case1, case2), case3)
+        )
+
+        return X_new, U_new, V_new, Veq_new, accepted
+
+    X, U, V, Veq, accepted = vmap(body)(alpha_values)
+    best_index = np.where(np.any(accepted), np.argmax(accepted), -1)
+
+    return X[best_index], U[best_index], V[best_index], Veq[best_index]
+
+@partial(jit, static_argnums=(0, 13))
+def parallel_l1_merit_line_search_equality(
+    model_evaluator,
+    X_in,
+    U_in,
+    V_in,
+    Veq_in,
+    dX,
+    dU,
+    dV,
+    dVeq,
+    current_cost,
+    current_c,
+    q,
+    r,
+    num_alpha=11,
+    armijo=1e-4,
+    gamma_min=1.0,
+    gamma_mult=1.5,
+    eps=1e-12,
+    c_scale=1.0,
+):
+    """Parallel exact-L1 merit line search.
+
+    model_evaluator(X, U) should return:
+      cost, constraint_vector
+
+    constraint_vector should include all defects/equalities in one flat or
+    broadcast-compatible array.
+    """
+
+    alpha_values = np.exp2(-np.arange(num_alpha, dtype=X_in.dtype))
+
+    c0 = current_c * c_scale
+    c0_l1 = np.sum(np.abs(c0))
+
+    # Use primal-dual multipliers to set the exact-L1 penalty.
+    lambda_inf = np.maximum(np.max(np.abs(V_in)), np.max(np.abs(Veq_in)))
+    gamma = np.maximum(gamma_min, gamma_mult * lambda_inf)
+
+    # If the objective directional derivative is positive, gamma must be
+    # large enough for the merit directional derivative to be negative,
+    # assuming the SQP direction approximately satisfies C + C_z dz = 0.
+    gradJ_d = np.sum(q * dX) + np.sum(r * dU)
+    gamma_needed = np.where(c0_l1 > eps, (gradJ_d + 1.0) / (c0_l1 + eps), gamma)
+    gamma = np.maximum(gamma, gamma_needed)
+
+    merit0 = current_cost + gamma * c0_l1
+
+    # If the SQP direction satisfies the linearized constraints,
+    # C_z dz ≈ -C, then the L1 merit directional derivative is:
+    merit_slope = np.where(c0_l1 > eps, gradJ_d - gamma * c0_l1, gradJ_d)
+
+    def body(alpha):
+        X_new = X_in + alpha * dX
+        U_new = U_in + alpha * dU
+        V_new = V_in + alpha * dV
+        Veq_new = Veq_in + alpha * dVeq
+
+        cost_new, c_new_raw = model_evaluator(X_new, U_new)
+        c_new = c_new_raw * c_scale
+        merit_new = cost_new + gamma * np.sum(np.abs(c_new))
+
+        finite = (
+            np.all(np.isfinite(X_new))
+            & np.all(np.isfinite(U_new))
+            & np.all(np.isfinite(V_new))
+            & np.all(np.isfinite(Veq_new))
+            & np.isfinite(cost_new)
+            & np.all(np.isfinite(c_new_raw))
+            & np.isfinite(merit_new)
+        )
+
+        accepted = finite & (merit_slope < 0.0) & (
+            merit_new <= merit0 + armijo * alpha * merit_slope
+        )
+
+        safe_merit = np.where(finite, merit_new, np.inf)
+        return X_new, U_new, V_new, Veq_new, cost_new, c_new_raw, safe_merit, accepted
+
+    X, U, V, Veq, costs, constraints, merits, accepted = vmap(body)(alpha_values)
+
+    any_accepted = np.any(accepted)
+    best_index = np.where(any_accepted, np.argmax(accepted), np.argmin(merits))
+    alpha_best = alpha_values[best_index]
+
+    X_best = np.where(any_accepted, X[best_index], X_in)
+    U_best = np.where(any_accepted, U[best_index], U_in)
+    V_best = np.where(any_accepted, V[best_index], V_in)
+    Veq_best = np.where(any_accepted, Veq[best_index], Veq_in)
+    cost_best = np.where(any_accepted, costs[best_index], current_cost)
+    c_best = np.where(any_accepted, constraints[best_index], current_c)
+    merit_best = np.where(any_accepted, merits[best_index], merit0)
+
+    return (
+        X_best,
+        U_best,
+        V_best,
+        Veq_best,
+        any_accepted,
+        alpha_best
+    )
+
 @partial(jit, static_argnums=(0, 1))
 def model_evaluator_helper(cost, dynamics,x0, X, U):
     """Evaluates the costs and constraints based on the provided primal variables.
@@ -670,6 +1020,28 @@ def model_evaluator_helper(cost, dynamics,x0, X, U):
     c = np.vstack([x0 - X[0], vmap(residual_fn)(np.arange(T))])
 
     return g, c
+
+
+@partial(jit, static_argnums=(0, 1, 2))
+def model_evaluator_equality_helper(cost, dynamics, equality, x0, X, U):
+    """Evaluates cost and flattened dynamics/stage-equality residuals."""
+
+    T = U.shape[0]
+    costs = vmap(cost)(X, np.pad(U, [[0, 1], [0, 0]]), np.arange(T + 1))
+    g = np.sum(costs)
+
+    residual_fn = lambda t: dynamics(X[t], U[t], t) - X[t + 1]
+    c = np.vstack([x0 - X[0], vmap(residual_fn)(np.arange(T))])
+    h = vmap(equality)(X[:-1], U, np.arange(T))
+
+    return g, np.concatenate([c.reshape([-1]), h.reshape([-1])])
+
+
+@partial(jit, static_argnums=(0,))
+def stage_equality_evaluator(equality, X, U):
+    """Evaluates stage equality constraints for t = 0, ..., T - 1."""
+
+    return vmap(equality)(X[:-1], U, np.arange(U.shape[0]))
 
 
 @partial(jit, static_argnums=(0,))
@@ -727,6 +1099,181 @@ def direct_model_delta_terms(Q, q, R, r, M, dX, dU):
     )
     delta2 = delta2_state + delta2_control + delta2_cross
     return delta1, delta2
+
+
+@jit
+def equality_fddp_model_delta_terms(R, r, B, P, p, defects, k, dX):
+    """Feasibility-aware expected cost variation from the paper.
+
+    The constrained Riccati recursion uses the dynamics defects in its linear
+    rollout. These terms implement Eqs. (24)-(25) in the paper, adapted to this
+    codebase's sign convention where the feed-forward control increment is
+    ``k`` and the expected cost variation is
+    ``alpha * (delta1 + 0.5 * alpha * delta2)``.
+    """
+
+    T = k.shape[0]
+
+    def terms(t):
+        BtP = B[t].T @ P[t + 1]
+        Qu = r[t] + B[t].T @ p[t + 1] + BtP @ defects[t + 1]
+        Quu = R[t] + BtP @ B[t]
+        f_bar = defects[t + 1]
+        dx_next = dX[t + 1]
+
+        delta1 = k[t].T @ Qu + f_bar.T @ (p[t + 1] - P[t + 1] @ dx_next)
+        delta2 = (
+            k[t].T @ Quu @ k[t]
+            + f_bar.T @ (2.0 * P[t + 1] @ dx_next - P[t + 1] @ f_bar)
+        )
+        return delta1, delta2
+
+    delta1, delta2 = vmap(terms)(np.arange(T))
+    return np.sum(delta1), np.sum(delta2)
+
+
+@jit
+def fddp_l1_infeasibility(defects, h):
+    """L1 infeasibility used by the equality-constrained DDP merit function."""
+
+    return np.sum(np.abs(defects)) + np.sum(np.abs(h))
+
+
+@jit
+def update_fddp_merit_penalty(
+    merit_penalty,
+    expected_delta_unit,
+    current_infeasibility,
+    merit_rho=0.1,
+    eps=1e-12,
+):
+    """Penalty update from Eq. (27), with this implementation's sign convention."""
+
+    penalty_needed = np.where(
+        current_infeasibility > eps,
+        np.maximum(expected_delta_unit, 0.0)
+        / ((1.0 - merit_rho) * current_infeasibility + eps),
+        merit_penalty,
+    )
+    return np.maximum(merit_penalty, penalty_needed)
+
+
+@partial(jit, static_argnums=(0, 1, 2, 4))
+def parallel_equality_fddp_line_search(
+    cost,
+    dynamics,
+    equality,
+    x0,
+    num_alpha,
+    X_in,
+    U_in,
+    V_in,
+    Veq_in,
+    K,
+    k,
+    dV,
+    dVeq,
+    current_cost,
+    current_defects,
+    current_h,
+    delta1,
+    delta2,
+    merit_penalty,
+    eta1=0.1,
+    eta2=2.0,
+):
+    """Paper-style FDDP line search for stage equality constraints.
+
+    The trial states are produced by the feasibility-driven nonlinear rollout,
+    which contracts dynamics defects by ``1 - alpha``. Acceptance follows the
+    Goldstein-inspired test on the L1 merit function from Eqs. (26)-(29).
+    """
+
+    alpha_values = np.exp2(-np.arange(num_alpha, dtype=X_in.dtype))
+    current_infeasibility = fddp_l1_infeasibility(current_defects, current_h)
+    merit0 = current_cost + merit_penalty * current_infeasibility
+
+    def evaluate_alpha(alpha):
+        X_new, U_new = direct_optimal_control_rollout_with_defects(
+            dynamics, x0, X_in, U_in, K, k, current_defects, alpha
+        )
+        V_new = V_in + alpha * dV
+        Veq_new = Veq_in + alpha * dVeq
+
+        cost_new = direct_cost_evaluator_helper(cost, X_new, U_new)
+        defects_new = direct_dynamics_defect_helper(dynamics, x0, X_new, U_new)
+        h_new = stage_equality_evaluator(equality, X_new, U_new)
+        infeasibility_new = fddp_l1_infeasibility(defects_new, h_new)
+        merit_new = cost_new + merit_penalty * infeasibility_new
+
+        expected_delta = alpha * (delta1 + 0.5 * alpha * delta2)
+        expected_merit_delta = (
+            expected_delta - merit_penalty * alpha * current_infeasibility
+        )
+        goldstein_bound = np.where(
+            expected_merit_delta <= 0.0,
+            eta1 * expected_merit_delta,
+            eta2 * expected_delta,
+        )
+        actual_merit_delta = merit_new - merit0
+
+        finite = np.logical_and(np.all(np.isfinite(X_new)), np.all(np.isfinite(U_new)))
+        finite = np.logical_and(finite, np.all(np.isfinite(V_new)))
+        finite = np.logical_and(finite, np.all(np.isfinite(Veq_new)))
+        finite = np.logical_and(finite, np.isfinite(cost_new))
+        finite = np.logical_and(finite, np.all(np.isfinite(defects_new)))
+        finite = np.logical_and(finite, np.all(np.isfinite(h_new)))
+        finite = np.logical_and(finite, np.isfinite(merit_new))
+
+        accepted = np.logical_and(finite, actual_merit_delta <= goldstein_bound)
+        safe_merit = np.where(finite, merit_new, np.inf)
+        return (
+            X_new,
+            U_new,
+            V_new,
+            Veq_new,
+            defects_new,
+            h_new,
+            cost_new,
+            safe_merit,
+            accepted,
+        )
+
+    (
+        X_candidates,
+        U_candidates,
+        V_candidates,
+        Veq_candidates,
+        defect_candidates,
+        h_candidates,
+        cost_candidates,
+        merit_candidates,
+        accepted,
+    ) = vmap(evaluate_alpha)(alpha_values)
+
+    any_accepted = np.any(accepted)
+    best_index = np.where(any_accepted, np.argmax(accepted), np.argmin(merit_candidates))
+    alpha_best = alpha_values[best_index]
+
+    X_best = np.where(any_accepted, X_candidates[best_index], X_in)
+    U_best = np.where(any_accepted, U_candidates[best_index], U_in)
+    V_best = np.where(any_accepted, V_candidates[best_index], V_in)
+    Veq_best = np.where(any_accepted, Veq_candidates[best_index], Veq_in)
+    defects_best = np.where(any_accepted, defect_candidates[best_index], current_defects)
+    h_best = np.where(any_accepted, h_candidates[best_index], current_h)
+    cost_best = np.where(any_accepted, cost_candidates[best_index], current_cost)
+
+    return (
+        X_best,
+        U_best,
+        V_best,
+        Veq_best,
+        defects_best,
+        h_best,
+        cost_best,
+        alpha_best,
+        any_accepted,
+    )
 
 
 @partial(jit, static_argnums=(0, 1, 2, 3))
@@ -916,6 +1463,144 @@ def fddp_mpc(
 
     return X, U, defects_new
 
+
+@partial(jit, static_argnums=(0, 1, 2, 3, 11, 15))
+def mpc_equality_fddp(
+    cost,
+    dynamics,
+    hessian_approx,
+    limited_mempory,
+    reference,
+    parameter,
+    W,
+    x0,
+    X_in,
+    U_in,
+    V_in,
+    equality,
+    Veq_in,
+    regularization,
+    merit_penalty=1e-6,
+    num_alpha=11,
+    merit_rho=0.1,
+    eta1=0.1,
+    eta2=2.0,
+):
+    """Single equality-constrained FDDP step.
+
+    This follows the equality-constrained DDP forward-pass logic from the
+    inverse-dynamics MPC paper: constrained Riccati search direction,
+    feasibility-driven nonlinear rollout, merit penalty update, and the
+    Goldstein-inspired acceptance test.
+
+    Returns:
+      X, U, V, Veq, regularization, merit_penalty, alpha_best, accepted.
+    """
+
+    _equality = partial(equality, parameter=parameter)
+    _cost = partial(cost, W, reference)
+    if hessian_approx is not None:
+        _hessian_approx = partial(hessian_approx, W, reference)
+    else:
+        _hessian_approx = None
+    _dynamics = partial(dynamics, parameter=parameter)
+
+    defects0 = direct_dynamics_defect_helper(_dynamics, x0, X_in, U_in)
+    h0 = stage_equality_evaluator(_equality, X_in, U_in)
+    cost0 = direct_cost_evaluator_helper(_cost, X_in, U_in)
+
+    (
+        K,
+        k,
+        dX,
+        dU,
+        dV,
+        dVeq,
+        q,
+        r,
+        R,
+        B,
+        P,
+        p,
+    ) = compute_equality_fddp_search_direction(
+        _cost,
+        _dynamics,
+        _equality,
+        _hessian_approx,
+        limited_mempory,
+        x0,
+        X_in,
+        U_in,
+        V_in,
+        Veq_in,
+        defects0,
+        h0,
+        regularization,
+    )
+
+    delta1, delta2 = equality_fddp_model_delta_terms(
+        R, r, B, P, p, defects0, k, dX
+    )
+    expected_delta_unit = delta1 + 0.5 * delta2
+    current_infeasibility = fddp_l1_infeasibility(defects0, h0)
+    merit_penalty_new = update_fddp_merit_penalty(
+        merit_penalty,
+        expected_delta_unit,
+        current_infeasibility,
+        merit_rho=merit_rho,
+    )
+
+    (
+        X_new,
+        U_new,
+        V_new,
+        Veq_new,
+        defects_new,
+        h_new,
+        cost_new,
+        alpha_best,
+        any_accepted,
+    ) = parallel_equality_fddp_line_search(
+        _cost,
+        _dynamics,
+        _equality,
+        x0,
+        num_alpha,
+        X_in,
+        U_in,
+        V_in,
+        Veq_in,
+        K,
+        k,
+        dV,
+        dVeq,
+        cost0,
+        defects0,
+        h0,
+        delta1,
+        delta2,
+        merit_penalty_new,
+        eta1=eta1,
+        eta2=eta2,
+    )
+
+    regularization_new = np.where(
+        any_accepted, regularization * 0.75, regularization * 1.25
+    )
+    regularization_new = np.clip(regularization_new, 1e-6, 1e1)
+
+    return (
+        X_new,
+        U_new,
+        V_new,
+        Veq_new,
+        regularization_new,
+        merit_penalty_new,
+        alpha_best,
+        any_accepted,
+    )
+
+
 @partial(jit, static_argnums=(0,1,2,3,11))
 def mpc(
     cost,
@@ -999,3 +1684,86 @@ def mpc(
     num_alpha=num_alpha,)
 
     return X_new, U_new, V_new
+
+def mpc_equality(
+    cost,
+    dynamics,
+    hessian_approx,
+    limited_mempory,
+    reference,
+    parameter,
+    W,
+    x0,
+    X_in,
+    U_in,
+    V_in,
+    equality,
+    Veq_in,
+    regularization,
+    num_alpha=11,
+):
+    """Single MPC SQP step with stage equality constraints.
+
+    ``equality`` follows the same convention as ``cost``:
+    ``equality(W, reference, x, u, t) -> residual`` for t = 0, ..., T - 1.
+    Passing ``Veq_in`` warm-starts the equality multipliers; when omitted they
+    are initialized to zeros with the stage equality residual shape.
+    """
+
+    _equality = partial(equality, parameter=parameter)
+    _cost = partial(cost, W, reference)
+    if hessian_approx is not None:
+        _hessian_approx = partial(hessian_approx, W, reference)
+    else:
+        _hessian_approx = None
+    _dynamics = partial(dynamics, parameter=parameter)
+
+    dynamics_evaluator = partial(model_evaluator_helper, _cost, _dynamics, x0)
+    g, c = dynamics_evaluator(X_in, U_in)
+    h = stage_equality_evaluator(_equality, X_in, U_in)
+
+    dX, dU, dV, dVeq, q, r = compute_equality_search_direction(
+        _cost,
+        _dynamics,
+        _equality,
+        _hessian_approx,
+        limited_mempory,
+        x0,
+        X_in,
+        U_in,
+        V_in,
+        Veq_in,
+        c,
+        h,
+        regularization
+    )
+
+    model_evaluator = partial(
+        model_evaluator_equality_helper,
+        _cost,
+        _dynamics,
+        _equality,
+        x0,
+    )
+    _, residual = model_evaluator(X_in, U_in)
+
+    X_new, U_new, V_new, Veq_new, any_accepted, alpha_best = parallel_l1_merit_line_search_equality(
+        model_evaluator,
+        X_in,
+        U_in,
+        V_in,
+        Veq_in,
+        dX,
+        dU,
+        dV,
+        dVeq,
+        g,
+        residual,
+        q,
+        r,
+        num_alpha=num_alpha,
+    )
+    regularization_new = np.where(any_accepted, regularization * 0.75, regularization * 1.25)
+    regularization_new = np.clip(regularization_new, 1e-6, 1e1)
+    return X_new, U_new, V_new, Veq_new, regularization_new, alpha_best, any_accepted
+    

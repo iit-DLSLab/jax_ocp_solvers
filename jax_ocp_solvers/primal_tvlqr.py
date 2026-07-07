@@ -51,7 +51,7 @@ def lqr_step(P, p, Q, q, R, r, M, A, B, c):
 
     return K, k, P, p
 
-def constrained_lqr_step(P, p, Q, q, R, r, M, A, B, c,hx,hu,h_bar):
+def constrained_lqr_step(P, p, Q, q, R, r, M, A, B, c, hx, hu, h_bar):
     """Single LQR Step.
 
     Args:
@@ -71,35 +71,42 @@ def constrained_lqr_step(P, p, Q, q, R, r, M, A, B, c,hx,hu,h_bar):
       P, p: updated matrices encoding quadratic value function.
     """
     symmetrize = lambda x: 0.5 * (x + x.T)
-    AtP = A.T @ P 
-    AtPA = AtP @ A
+    AtP = A.T @ P
+    AtPA = symmetrize(AtP @ A)
     BtP = B.T @ P
     BtPA = BtP @ A
 
     H = BtPA + M.T
     h = B.T @ p + BtP @ c + r
 
-    G = R + BtP @ B
-    psi = scipy.linalg.solve(G,hu.T)
-    Quu_bar = scipy.linalg.solve(hu@psi,np.eye(hu.shape[0]))
-    # K_k = solve_symmetric_positive_definite_system(
-    #     G, -np.hstack((H, h.reshape([-1, 1])))
-    # )
-    K_k = np.linalg.solve(G, np.hstack((H, h.reshape([-1, 1]))))
-    K = K_k[:, :-1]
-    k = K_k[:, -1]
-    ks = h_bar - hu@k
-    Ks = hx - hu@K
+    G = symmetrize(R + BtP @ B)
+    unconstrained_policy = scipy.linalg.solve(
+        G, -np.hstack((H, h.reshape([-1, 1])))
+    )
+    K_u = unconstrained_policy[:, :-1]
+    k_u = unconstrained_policy[:, -1]
 
-    pi = k + (ks.T@Quu_bar@psi.T).T
-    Pi = K + (Ks.T@Quu_bar@psi.T).T
+    psi = scipy.linalg.solve(G, hu.T)
+    constraint_metric = hu @ psi
+    eta_policy = scipy.linalg.solve(
+        constraint_metric,
+        np.hstack(
+            (
+                hx + hu @ K_u,
+                (h_bar + hu @ k_u).reshape([-1, 1]),
+            )
+        ),
+    )
+    K_eta = eta_policy[:, :-1]
+    k_eta = eta_policy[:, -1]
 
-    P = Q + AtPA + (Pi.T@G -2*H.T)@Pi
-    p = q + A.T@p + Pi.T@(G@pi - h)-H.T@pi
-    # P = Q + AtPA + K.T @ H
-    # p = q + A.T @ p + AtP @ c + K.T @ h
+    K = K_u - psi @ K_eta
+    k = k_u - psi @ k_eta
 
-    return Pi, pi, P, p, Quu_bar@Ks, Quu_bar@ks
+    P = symmetrize(Q + AtPA + K.T @ G @ K + K.T @ H + H.T @ K)
+    p = q + A.T @ p + AtP @ c + K.T @ G @ k + K.T @ h + H.T @ k
+
+    return K, k, P, p, K_eta, k_eta
 @jit
 def tvlqr(Q, q, R, r, M, A, B, c):
     """Discrete-time Finite Horizon Time-varying LQR.
@@ -187,12 +194,13 @@ def tvlqr_constrained(Q, q, R, r, M, A, B, c,hx,hu,h_bar):
         Ks,
         ks,
     )
+
+tvlqr_equality = tvlqr_constrained
+
+
 @jit
 def tvlqr_gpu_constrained(Q, q, R, r, M, A, B, c,hx,hu,h_bar):
-    """Discrete-time Finite Horizon Time-varying LQR.
-
-    This is a O(log T) parallel time complexity implementation, based on
-    https://ieeexplore.ieee.org/document/9697418.
+    """Associative-scan equality-constrained finite-horizon TVLQR.
 
     Args:
       Q: [T+1, n, n] numpy array.
@@ -203,7 +211,9 @@ def tvlqr_gpu_constrained(Q, q, R, r, M, A, B, c,hx,hu,h_bar):
       A: [T, n, n]   numpy array.
       B: [T, n, m]   numpy array.
       c: [T, n]      numpy array.
-      delta: Enforces positive definiteness by ensuring smallest eigenval > delta.
+      hx: [T, p, n]   Equality Jacobian with respect to state.
+      hu: [T, p, m]   Equality Jacobian with respect to control.
+      h_bar: [T, p]   Equality residual.
 
     Returns:
       K: [T, m, n] Gains
@@ -213,6 +223,8 @@ def tvlqr_gpu_constrained(Q, q, R, r, M, A, B, c,hx,hu,h_bar):
     """
     T = Q.shape[0] - 1
     n = Q.shape[1]
+    m = R.shape[1]
+    p_dim = hu.shape[1]
 
     def fn(next, prev):
         def decompose(elem):
@@ -246,56 +258,44 @@ def tvlqr_gpu_constrained(Q, q, R, r, M, A, B, c,hx,hu,h_bar):
             ]
         )
 
-    def chol_inv(t):
-        f = scipy.linalg.cho_factor(R[t])
-        m = R[t].shape[0]
-        return scipy.linalg.cho_solve(f, np.eye(m))
+    def constrained_conditional_value(t):
+        zero_pp = np.zeros([p_dim, p_dim], dtype=R.dtype)
+        zero_pn = np.zeros([p_dim, n], dtype=R.dtype)
+        kkt = np.concatenate(
+            [
+                np.concatenate([R[t], hu[t].T], axis=1),
+                np.concatenate([hu[t], zero_pp], axis=1),
+            ],
+            axis=0,
+        )
+        kkt_inv = np.linalg.solve(kkt, np.eye(m + p_dim, dtype=R.dtype))
 
-    Rinv = vmap(chol_inv)(np.arange(T))
-    BRinv = vmap(lambda t: B[t] @ Rinv[t])(np.arange(T))
-    MRinv = vmap(lambda t: M[t] @ Rinv[t])(np.arange(T))
+        D_x = np.concatenate([M[t].T, hx[t]], axis=0)
+        D_lambda = np.concatenate([B[t].T, zero_pn], axis=0)
+        d0 = np.concatenate([r[t], h_bar[t]], axis=0)
+
+        DlambdaT_kkt_inv = D_lambda.T @ kkt_inv
+        DxT_kkt_inv = D_x.T @ kkt_inv
+
+        A_bar = A[t] - DlambdaT_kkt_inv @ D_x
+        c_bar = c[t] - DlambdaT_kkt_inv @ d0
+        C_bar = DlambdaT_kkt_inv @ D_lambda
+        p_bar = q[t] - DxT_kkt_inv @ d0
+        P_bar = Q[t] - DxT_kkt_inv @ D_x
+
+        return A_bar, c_bar, C_bar, p_bar, P_bar
+
+    A_bar, c_bar, C_bar, p_bar, P_bar = vmap(constrained_conditional_value)(
+        np.arange(T)
+    )
 
     elems = np.concatenate(
         [
-            # The A matrices.
-            np.concatenate(
-                [
-                    A - vmap(lambda t: BRinv[t] @ M[t].T)(np.arange(T)),
-                    np.zeros([1, n, n]),
-                ]
-            ),
-            # The c vectors (b, in the notation of https://ieeexplore.ieee.org/document/9697418).
-            np.concatenate(
-                [
-                    (c - vmap(lambda t: BRinv[t] @ r[t])(np.arange(T))).reshape(
-                        [T, 1, n]
-                    ),
-                    np.zeros([1, 1, n]),
-                ]
-            ),
-            # The C matrices.
-            np.concatenate(
-                [
-                    vmap(lambda t: BRinv[t] @ B[t].T)(np.arange(T)),
-                    np.zeros([1, n, n]),
-                ]
-            ),
-            # The p vectors (-eta, in the notation of https://ieeexplore.ieee.org/document/9697418).
-            q.reshape([T + 1, 1, n])
-            - np.concatenate(
-                [
-                    vmap(lambda t: MRinv[t] @ r[t])(np.arange(T)).reshape([T, 1, n]),
-                    np.zeros([1, 1, n]),
-                ]
-            ),
-            # The P matrices (J, in the notation of https://ieeexplore.ieee.org/document/9697418).
-            Q
-            - np.concatenate(
-                [
-                    vmap(lambda t: MRinv[t] @ M[t].T)(np.arange(T)),
-                    np.zeros([1, n, n]),
-                ]
-            ),
+            np.concatenate([A_bar, np.zeros([1, n, n])]),
+            np.concatenate([c_bar.reshape([T, 1, n]), np.zeros([1, 1, n])]),
+            np.concatenate([C_bar, np.zeros([1, n, n])]),
+            np.concatenate([p_bar.reshape([T, 1, n]), q[T].reshape([1, 1, n])]),
+            np.concatenate([P_bar, Q[T].reshape([1, n, n])]),
         ],
         axis=1,
     )
@@ -306,34 +306,31 @@ def tvlqr_gpu_constrained(Q, q, R, r, M, A, B, c,hx,hu,h_bar):
     p = result[:, 2 * n + 1, :]
 
     def getKs(t):
-        # symmetrize = lambda x: 0.5 * (x + x.T)
-        BtP = B[t].T @ P[t + 1]
-        BtPA = BtP @ A[t]
+        K, k, _, _, K_eq, k_eq = constrained_lqr_step(
+            P[t + 1],
+            p[t + 1],
+            Q[t],
+            q[t],
+            R[t],
+            r[t],
+            M[t],
+            A[t],
+            B[t],
+            c[t],
+            hx[t],
+            hu[t],
+            h_bar[t],
+        )
+        return K, k, K_eq, k_eq
 
-        H = BtPA + M[t].T
-        h = B[t].T @ p[t + 1] + BtP @ c[t] + r[t]
+    K, k, K_eq, k_eq = vmap(getKs)(np.arange(T))
 
-        # G = symmetrize(R[t] + BtP @ B[t])
+    return K, k, P, p, K_eq, k_eq
 
-        psi = scipy.linalg.solve(R[t] + BtP @ B[t],hu[t].T)
-        Quu_bar = scipy.linalg.solve(hu[t]@psi,np.eye(hu[t].shape[0]))
-        
-        # f = scipy.linalg.cho_factor(G)
-        K_k = scipy.linalg.solve(R[t] + BtP @ B[t], -np.hstack((H, h.reshape([-1, 1]))))
-        K = K_k[:, :-1]
-        k = K_k[:, -1]
-        
-        ks = h_bar[t] + hu[t]@k
-        Ks = hx[t] + hu[t]@K
 
-        pi = k - (ks.T@Quu_bar@psi.T).T
-        Pi = K - (Ks.T@Quu_bar@psi.T).T
-    
-        return Pi, pi, Quu_bar@Ks, Quu_bar@ks
+tvlqr_gpu_equality = tvlqr_gpu_constrained
 
-    K, k, Ks, ks = vmap(getKs)(np.arange(T))
 
-    return K, k, P, p, Ks, ks
 @jit
 def tvlqr_gpu(Q, q, R, r, M, A, B, c):
     """Discrete-time Finite Horizon Time-varying LQR.
@@ -637,7 +634,20 @@ def rollout_gpu_constrained(K, k, x0, A, B, c, Ks, ks):
         ]
     )
 
-    U = vmap(lambda t: -K[t] @ X[t] - k[t])(np.arange(T))
-    Veq = vmap(lambda t: Ks[t] @ X[t] + ks[t])(np.arange(T+1))
+    U = vmap(lambda t: K[t] @ X[t] + k[t])(np.arange(T))
+    Veq = vmap(lambda t: Ks[t] @ X[t] + ks[t])(np.arange(T))
 
     return X, U, Veq
+
+
+@jit
+def rollout_constrained(K, k, x0, A, B, c, Ks, ks, alpha=1.0):
+    """Roll out a linear equality-constrained policy and multiplier policy."""
+
+    X, U = rollout(K, k, x0, A, B, c, alpha)
+    Veq = vmap(lambda t: Ks[t] @ X[t] + alpha * ks[t])(np.arange(k.shape[0]))
+    return X, U, Veq
+
+
+rollout_equality = rollout_constrained
+rollout_gpu_equality = rollout_gpu_constrained
